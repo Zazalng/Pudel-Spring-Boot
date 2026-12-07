@@ -46,29 +46,11 @@ if grep -q "your_discord_bot_token_here" .env; then
     exit 1
 fi
 
-# Load environment variables (filter out JAVA_OPTS which contains spaces)
-while IFS= read -r line || [ -n "$line" ]; do
-    # Strip Windows carriage return
-    line="${line%$'\r'}"
-    # Skip comments and empty lines
-    [[ "$line" =~ ^#.*$ ]] && continue
-    [[ -z "$line" ]] && continue
-    # Extract key and value
-    key="${line%%=*}"
-    value="${line#*=}"
-    # Skip empty keys
-    [[ -z "$key" ]] && continue
-    # Skip JAVA_OPTS (has spaces that break shell)
-    [[ "$key" == "JAVA_OPTS" ]] && continue
-    # Export the variable (strip surrounding double or single quotes, as compose does)
-    if [[ "$value" =~ ^\'.*\'$ ]]; then
-        value="${value:1:${#value}-2}"
-    else
-        value="${value%\"}"
-        value="${value#\"}"
-    fi
-    export "$key"="$value"
-done < .env
+# Shared .env parsing + database pre-flight (also used by scripts/update.sh).
+source "$(dirname "$0")/lib/pudel-env.sh"
+
+# Load environment variables (JAVA_OPTS skipped: it contains spaces)
+pudel_load_env .env
 
 # ===========================================
 # Determine DB deployment intent from POSTGRES_SSL:
@@ -80,94 +62,9 @@ done < .env
 # The same POSTGRES_SSL switch drives scripts/docker-entrypoint.sh, which
 # builds the JDBC URL and hands TLS to PudelPgSSLFactory.
 # ===========================================
-POSTGRES_SSL_LC=$(echo "${POSTGRES_SSL:-false}" | tr '[:upper:]' '[:lower:]')
-if [ "$POSTGRES_SSL_LC" = "true" ]; then
-    DB_MODE="external"
-else
-    DB_MODE="local"
-fi
-
-if [ "$DB_MODE" = "external" ]; then
-    echo -e "\n${BLUE}Database mode: EXTERNAL (verify-full mTLS to ${POSTGRES_HOST:-<POSTGRES_HOST unset>})${NC}"
-
-    # External connections must be verify-full.
-    MODE_LC=$(echo "${POSTGRES_SSL_MODE:-}" | tr '[:upper:]' '[:lower:]')
-    if [ "$MODE_LC" != "verify-full" ]; then
-        echo -e "${RED}Error: external Postgres requires POSTGRES_SSL_MODE=verify-full (got '${POSTGRES_SSL_MODE:-unset}').${NC}"
-        exit 1
-    fi
-    if [ -z "${POSTGRES_HOST}" ] || [ "${POSTGRES_HOST}" = "localhost" ] || [ "${POSTGRES_HOST}" = "postgres" ]; then
-        echo -e "${RED}Error: set POSTGRES_HOST to your external database host (not '${POSTGRES_HOST:-unset}').${NC}"
-        exit 1
-    fi
-
-    # The PEM client cert + PKCS#8 key pair was replaced by one PKCS#12 bundle.
-    if [ -n "${POSTGRES_SSL_CLIENT_CERT}${POSTGRES_SSL_CLIENT_KEY}" ]; then
-        echo -e "${RED}Error: POSTGRES_SSL_CLIENT_CERT / POSTGRES_SSL_CLIENT_KEY are no longer used.${NC}"
-        echo -e "${YELLOW}Bundle them into a password-protected PKCS#12 (openssl prompts for the password):${NC}"
-        echo -e "  openssl pkey -inform DER -in keys/client.pk8 -out keys/client.key"
-        echo -e "  openssl pkcs12 -export -name pudel -in keys/client.crt -inkey keys/client.key -out keys/client.p12"
-        echo -e "  rm keys/client.key keys/client.pk8"
-        echo -e "${YELLOW}then in .env remove those two lines and set:${NC}"
-        echo -e "  POSTGRES_SSL_CLIENT_KEYSTORE=/app/keys/client.p12"
-        echo -e "  POSTGRES_SSL_CLIENT_KEYSTORE_PASSWORD=<the export password>"
-        exit 1
-    fi
-
-    # Verify the mTLS material referenced by .env exists on the host.
-    # Paths are user-defined; map the in-container /app/keys prefix back to keys/.
-    missing=""
-    for var in POSTGRES_SSL_CA_CERT POSTGRES_SSL_CLIENT_KEYSTORE; do
-        path="${!var}"
-        if [ -z "$path" ]; then
-            missing="${missing} ${var}(unset)"
-            continue
-        fi
-        host_path="${path/#\/app\/keys/keys}"
-        [ -f "$host_path" ] || missing="${missing} ${host_path}(${var})"
-    done
-    [ -n "${POSTGRES_SSL_CLIENT_KEYSTORE_PASSWORD}" ] || missing="${missing} POSTGRES_SSL_CLIENT_KEYSTORE_PASSWORD(unset)"
-    if [ -n "$missing" ]; then
-        echo -e "${RED}Error: verify-full mTLS requires the server CA, the client PKCS#12 and its password:${NC}"
-        for m in $missing; do echo -e "  ${RED}- ${m}${NC}"; done
-        echo -e "${YELLOW}See keys/README.md for how to generate/place them.${NC}"
-        exit 1
-    fi
-
-    # Pre-flight the PKCS#12 with the configured password (MAC + decryption) and
-    # check the client certificate's validity window, so a bad keystore fails the
-    # deploy here instead of at the first JDBC connection inside the container.
-    if command -v openssl &> /dev/null; then
-        ks_host="${POSTGRES_SSL_CLIENT_KEYSTORE/#\/app\/keys/keys}"
-        p12_opts=""
-        if ! openssl pkcs12 -in "$ks_host" -noout -passin env:POSTGRES_SSL_CLIENT_KEYSTORE_PASSWORD 2>/dev/null; then
-            # OpenSSL 3 needs -legacy for RC2/3DES-encrypted bundles exported by older tools.
-            if openssl pkcs12 -legacy -in "$ks_host" -noout -passin env:POSTGRES_SSL_CLIENT_KEYSTORE_PASSWORD 2>/dev/null; then
-                p12_opts="-legacy"
-            else
-                echo -e "${RED}Error: cannot open ${ks_host} with POSTGRES_SSL_CLIENT_KEYSTORE_PASSWORD (wrong password or not a PKCS#12 file).${NC}"
-                exit 1
-            fi
-        fi
-        client_cert=$(openssl pkcs12 $p12_opts -in "$ks_host" -clcerts -nokeys -passin env:POSTGRES_SSL_CLIENT_KEYSTORE_PASSWORD 2>/dev/null || true)
-        if ! printf '%s\n' "$client_cert" | grep -q "BEGIN CERTIFICATE"; then
-            echo -e "${RED}Error: ${ks_host} holds no client certificate for its private key.${NC}"
-            exit 1
-        fi
-        if ! printf '%s\n' "$client_cert" | openssl x509 -noout -checkend 0 > /dev/null 2>&1; then
-            echo -e "${RED}Error: the client certificate in ${ks_host} has expired.${NC}"
-            exit 1
-        fi
-        if ! printf '%s\n' "$client_cert" | openssl x509 -noout -checkend 2592000 > /dev/null 2>&1; then
-            echo -e "${YELLOW}Warning: the client certificate in ${ks_host} expires within 30 days.${NC}"
-        fi
-    else
-        echo -e "${YELLOW}Warning: openssl not found on the host - skipping the PKCS#12 pre-flight (the container still validates it on connect).${NC}"
-    fi
-    echo -e "${GREEN}External mTLS material verified (CA + PKCS#12) — postgres container will be skipped.${NC}"
-else
-    echo -e "\n${BLUE}Database mode: LOCAL (bundled postgres container, no SSL)${NC}"
-fi
+DB_MODE=$(pudel_db_mode)
+echo
+pudel_db_preflight || exit 1
 
 echo -e "\n${YELLOW}[1/4] Pulling required Docker images...${NC}"
 if [ "$DB_MODE" = "local" ]; then

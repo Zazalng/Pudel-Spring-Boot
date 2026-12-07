@@ -135,7 +135,20 @@ rm keys/client.key keys/client.pk8
 ```
 
 Then delete `POSTGRES_SSL_CLIENT_CERT` / `POSTGRES_SSL_CLIENT_KEY` from `.env`
-(`scripts/start.sh` refuses to start while they are still set).
+(`scripts/start.sh` and `scripts/update.sh` refuse to deploy while they are still set).
+
+**Order matters on the first update that brings this change.** The deployed
+`update.sh` predates its own pre-flight (bash runs the copy it started with), so
+it would rebuild and replace the container without checking `.env`, and the new
+container would then stop at its entrypoint check. Migrate `keys/` and `.env`
+first, or pull and run the new script explicitly:
+
+```bash
+git pull origin main && ./scripts/update.sh --force
+```
+
+Later updates re-run the freshly pulled `update.sh`, validate before rebuilding
+and wait for the container to report healthy.
 
 ## Permissions
 
@@ -163,8 +176,10 @@ POSTGRES_SSL_CLIENT_KEYSTORE=/app/keys/client.p12
 POSTGRES_SSL_CLIENT_KEYSTORE_PASSWORD=<the export password>   # alphanumeric; compose expands '$'
 ```
 
-The chain: `start.sh` validates the files, opens the PKCS#12 with the password
-and checks the client certificate is not expired (needs `openssl` on the host);
+The chain: `start.sh` (first install) and `update.sh` (updates) share
+`scripts/lib/pudel-env.sh`, which validates the files, opens the PKCS#12 with the
+password and checks the client certificate is not expired (needs `openssl` on the
+host) before any container is replaced;
 `docker-entrypoint.sh` re-checks and builds
 `sslmode=verify-full&sslfactory=…PudelPgSSLFactory&channelBinding=require`,
 passing the two paths as `-Dpudel.ssl.ca` / `-Dpudel.ssl.keystore`. The password

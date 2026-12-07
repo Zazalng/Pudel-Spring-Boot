@@ -77,8 +77,9 @@ if [ -n "${POSTGRES_HOST}" ] && [ -n "${POSTGRES_PORT}" ] && [ -n "${POSTGRES_DB
     #                      identity from a password-protected PKCS#12. Paths go in as JVM
     #                      system properties (-Dpudel.ssl.*, the factory has a no-arg
     #                      constructor); the password stays in the environment only.
-    # EXTERNAL fails closed here as well, because deploys that skip start.sh
-    # (scripts/update.sh, plain `docker compose up`) reach this point unchecked.
+    # EXTERNAL fails closed here as well: start.sh / update.sh pre-flight on the
+    # host, but a manual `docker compose up` or an older update.sh reaches this
+    # point unchecked.
     POSTGRES_SSL_LC=$(echo "${POSTGRES_SSL:-false}" | tr '[:upper:]' '[:lower:]')
     if [ "${POSTGRES_SSL_LC}" = "true" ]; then
         MODE_LC=$(echo "${POSTGRES_SSL_MODE}" | tr '[:upper:]' '[:lower:]')
